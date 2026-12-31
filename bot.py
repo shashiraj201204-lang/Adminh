@@ -1,6 +1,6 @@
 import asyncio, html, logging, os, re, sqlite3, time
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from config import BOT_TOKEN, OWNER_ID
@@ -14,6 +14,7 @@ PATTERN = re.compile("|".join(map(re.escape, sorted(EMOJI, key=len, reverse=True
 db = sqlite3.connect(os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."), "xirus.db"))
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, status TEXT, joined TEXT);
+CREATE TABLE IF NOT EXISTS keys(key_id TEXT PRIMARY KEY, key TEXT);
 CREATE TABLE IF NOT EXISTS logs(ts TEXT, event TEXT);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);""")
 
@@ -24,11 +25,23 @@ def sql(q, *a):
 def log(event): sql("INSERT INTO logs VALUES(datetime('now'),?)", event)
 def esc(v): return html.escape("—" if v is None else str(v))
 
+# ---------- XIRUS font ----------
+SMALL = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")
+BOLD = str.maketrans({**{chr(65+i): chr(0x1D5D4+i) for i in range(26)}, **{str(i): chr(0x1D7EC+i) for i in range(10)}})
+# keys, IDs, code blocks, tags and entities stay exact
+KEEP = re.compile(r"(<code>.*?</code>|<[^>]+>|&#?\w+;|XM-\w+|XIRUS_\w+)", re.S)
+def fancy(text):
+    return "".join(p if i % 2 else p.translate(BOLD).translate(SMALL) for i, p in enumerate(KEEP.split(text)))
+
 # ---------- premium UI (normal emoji fallback) ----------
 def premium(text):
     return PATTERN.sub(lambda m: f'<tg-emoji emoji-id="{EMOJI[m[0]]}">{m[0]}</tg-emoji>', text)
 
 def button(emoji, label, data, style, level):
+    label = fancy(label)
+    if data.startswith("copy:"):
+        return InlineKeyboardButton(f"{emoji} {label}", copy_text=CopyTextButton(data[5:]),
+                                    api_kwargs={"style": style} if level else None)
     if level == 0:
         return InlineKeyboardButton(f"{emoji} {label}", callback_data=data)
     extra = {"style": style}
@@ -37,6 +50,7 @@ def button(emoji, label, data, style, level):
     return InlineKeyboardButton(label, callback_data=data, api_kwargs=extra)
 
 async def out(send, text, rows=()):
+    text = fancy(text)
     for level in (2, 1, 0):
         kb = InlineKeyboardMarkup([[button(*b, level) for b in r] for r in rows])
         try:
@@ -56,7 +70,9 @@ MENU = [[btn("🕒","Pending","users:PENDING:0"), btn("✅","Approved","users:AP
         [btn("🚫","Logout","logout","danger")]]
 
 # ---------- website API ----------
-class ApiError(Exception): pass
+class ApiError(Exception):
+    def __init__(self, kind, detail):
+        super().__init__(f"Error type: {kind}\n{detail}")
 
 class Site:
     http = csrf = None
@@ -67,27 +83,30 @@ class Site:
         try:
             await self.http.post("/index.php", data={"password": password, "login": "1"})
             page = (await self.http.get("/index.php")).text
-        except httpx.HTTPError:
-            raise ApiError("Website se connection nahi hua.")
+        except httpx.HTTPError as err:
+            raise ApiError(type(err).__name__, "Could not connect to the website.")
         found = re.search(r"""const\s+csrf\s*=\s*["']([^"']+)""", page)
-        if not found: raise ApiError("Login fail: password check karo.")
+        if not found: raise ApiError("LOGIN_FAILED", "No CSRF token found. Check the password.")
         self.csrf = found[1]
         await self.call("stats")
 
     async def call(self, action, payload=None):
-        if not self.csrf: raise ApiError("Pehle Website Login button dabao.")
-        warn = "" if action in ("stats","keys","devices") else " Result pakka nahi: dobara karne se pehle key list check karo."
+        if not self.csrf: raise ApiError("NOT_LOGGED_IN", "Tap Website Login first.")
+        warn = "" if action in ("stats","keys","devices") else "\nResult uncertain: check All Keys before retrying."
         try:
             r = await self.http.post(f"/api.php?action={action}", json=payload or {}, headers={"X-CSRF-Token": self.csrf})
             data = r.json()
-        except (httpx.HTTPError, ValueError):
-            raise ApiError("API se sahi jawab nahi aaya." + warn)
+        except httpx.HTTPError as err:
+            raise ApiError(type(err).__name__, f"Request failed.{warn}")
+        except ValueError:
+            raise ApiError("INVALID_JSON", f"HTTP {r.status_code}{warn}")
         if r.status_code in (401, 403):
             self.csrf = None
-            raise ApiError("Session expire. Website Login button dabao.")
-        if r.status_code != 200 or not isinstance(data, dict) or data.get("success") is not True:
             msg = data.get("message") if isinstance(data, dict) else None
-            raise ApiError(f"HTTP {r.status_code}: {msg or 'request fail'}")
+            raise ApiError(f"HTTP {r.status_code}", f"{msg or 'Access denied'}\nTap Website Login again.")
+        if not r.is_success or not isinstance(data, dict) or data.get("success") is not True:
+            msg = data.get("message") if isinstance(data, dict) else None
+            raise ApiError(f"HTTP {r.status_code}", f"{msg or 'Request failed'}{warn if r.status_code >= 500 else ''}")
         return data
 
 site = Site()
@@ -95,22 +114,30 @@ site = Site()
 def is_owner(u): return u.effective_user.id == OWNER_ID and u.effective_chat.type == "private"
 
 # ---------- start and text input ----------
-BAR = ReplyKeyboardMarkup([[KeyboardButton("🏠 Menu", api_kwargs={"style": "primary"})]],
+BAR = ReplyKeyboardMarkup([[KeyboardButton(fancy("🏠 Menu"), api_kwargs={"style": "primary"})]],
                           resize_keyboard=True, is_persistent=True)
+
+HELLO = f"✨━━━━━━━━━━━━✨\n👑 <b>{BRAND}</b> 👑\n✨━━━━━━━━━━━━✨\n\n💎 Premium Key Management\n🚀 Owner Panel: choose an option below"
 
 async def start(u, ctx):
     if u.effective_chat.type != "private": return
     reply = u.message.reply_text
     ctx.user_data.pop("wait", None)
     if is_owner(u):
-        await reply("👇 Menu button hamesha neeche rahega.", reply_markup=BAR)
-        return await out(reply, f"👑 <b>{BRAND}</b> Owner Panel", MENU)
+        await reply(fancy("✨ Menu button is always below."), reply_markup=BAR)
+        msg = await reply("▰▱▱▱")
+        try:
+            for frame in ("▰▰▱▱", "▰▰▰▱", "▰▰▰▰"):
+                await asyncio.sleep(0.4)
+                await msg.edit_text(frame)
+        except BadRequest: pass
+        return await out(msg.edit_text, HELLO, MENU)
     if sql("SELECT 1 FROM settings WHERE k='maint' AND v='1'"):
-        return await out(reply, "🔧 Maintenance chal raha hai, baad mein aana.")
+        return await out(reply, "🔧 Maintenance in progress. Please come back later.")
     user = u.effective_user
     row = sql("SELECT status FROM users WHERE id=?", user.id)
     status = row[0][0] if row else "PENDING"
-    await out(reply, f"🎀 <b>{BRAND}</b>\nAapka status: <b>{status}</b>")
+    await out(reply, f"🎀 <b>{BRAND}</b>\nYour status: <b>{status}</b>")
     if not row:
         sql("INSERT INTO users VALUES(?,?,?,date('now'))", user.id, user.full_name, status)
         log(f"new request {user.id}")
@@ -122,9 +149,9 @@ def actions(uid):
             [btn("🚫","Block",f"set:BLOCKED:{uid}","danger"), btn("👀","Profile",f"user:{uid}")],
             [btn("❌","Remove",f"set:REMOVED:{uid}","danger")]]
 
-PROMPTS = {"login": "💎 Website password bhejo.", "broadcast": "🚀 Broadcast message bhejo.",
-           "check": "🎯 Key paste karo.", "hours": "🕒 Expiry hours number mein bhejo.",
-           "devices": "🤖 Device limit number mein bhejo."}
+PROMPTS = {"login": "💎 Send the website password.", "broadcast": "🚀 Send the broadcast message.",
+           "check": "🎯 Paste the key.", "hours": "🕒 Send expiry hours as a number.",
+           "devices": "🤖 Send the device limit as a number."}
 CANCEL = [btn("❌","Cancel","menu","danger")]
 
 def gen_screen(ctx):
@@ -138,13 +165,13 @@ def gen_screen(ctx):
             [pick("d", v, t, limit) for v, t in ((0,"∞ Devices"),(1,"1"),(2,"2"),(5,"5"))],
             [btn("🤖","Custom Devices","ask_text:devices")],
             [btn("✅","Generate Key","do","success"), btn("❌","Cancel","menu","danger")]]
-    return f"✨ <b>Nayi Key</b>\nExpiry hours: {hours}\nDevices: {limit}\n(0 = unlimited)", rows
+    return f"✨ <b>New Key</b>\nExpiry hours: {hours}\nDevices: {limit}\n(0 = unlimited)", rows
 
 async def text_input(u, ctx):
     if not is_owner(u): return await start(u, ctx)
     text = u.message.text.strip()
     send = lambda **k: ctx.bot.send_message(OWNER_ID, **k)
-    if text == "🏠 Menu": return await start(u, ctx)
+    if text == fancy("🏠 Menu"): return await start(u, ctx)
     wait = ctx.user_data.pop("wait", None)
     if wait == "login":
         try: await u.message.delete()
@@ -153,10 +180,10 @@ async def text_input(u, ctx):
             await site.login(text)
             await out(send, "✅ Website connected.", MENU)
         except ApiError as err:
-            await out(send, f"❌ {esc(err)}", [[btn("🚀","Retry","ask_text:login","success")], HOME])
+            await out(send, f"❌ <b>Request Failed</b>\n<code>{esc(err)}</code>", [[btn("🚀","Retry","ask_text:login","success")], HOME])
     elif wait == "broadcast":
         ctx.user_data["message"] = text
-        await out(send, f"🚨 Sabhi approved users ko bhejein?\n\n{esc(text[:3000])}",
+        await out(send, f"🚨 Send to all approved users?\n\n<code>{esc(text[:3000])}</code>",
                   [[btn("✅","Send","send","success"), btn("❌","Cancel","menu","danger")]])
     elif wait == "check":
         try:
@@ -164,17 +191,17 @@ async def text_input(u, ctx):
                 data = (await c.post(f"{API}/validate", json={"key": text})).json()
             result = "\n".join(f"{esc(k)}: {esc(v)}" for k, v in data.items())
         except (httpx.HTTPError, ValueError, AttributeError):
-            result = "❌ Validate nahi ho paya."
+            result = "❌ Validation failed."
         await out(send, result, [HOME])
     elif wait in ("hours", "devices"):
         if not (text.isascii() and text.isdigit()):
             ctx.user_data["wait"] = wait
-            return await out(send, "❌ Sirf number bhejo.", [CANCEL])
+            return await out(send, "❌ Send numbers only.", [CANCEL])
         hours, limit = ctx.user_data.get("gen", (0, 0))
         ctx.user_data["gen"] = (int(text), limit) if wait == "hours" else (hours, int(text))
         await out(send, *gen_screen(ctx))
     else:
-        await out(send, "👇 Button se chuno.", MENU)
+        await out(send, "👇 Choose with a button.", MENU)
 
 # ---------- buttons ----------
 async def click(u, ctx):
@@ -188,7 +215,7 @@ async def click(u, ctx):
         await out(q.edit_message_text, text[:3500], [*rows, HOME])
     try:
         if cmd == "menu":
-            await out(q.edit_message_text, f"👑 <b>{BRAND}</b> Owner Panel", MENU)
+            await out(q.edit_message_text, HELLO, MENU)
         elif cmd == "users":
             status, page = a[0], int(a[1])
             rows = sql("SELECT id,name FROM users WHERE ?='ALL' OR status=? LIMIT 9 OFFSET ?", status, status, page*8)
@@ -201,7 +228,7 @@ async def click(u, ctx):
         elif cmd == "set":
             status, uid = a[0], int(a[1])
             sql("UPDATE users SET status=? WHERE id=?", status, uid); log(f"{status} {uid}")
-            try: await out(lambda **k: ctx.bot.send_message(uid, **k), f"💎 Aapka status: <b>{status}</b>")
+            try: await out(lambda **k: ctx.bot.send_message(uid, **k), f"💎 Your status: <b>{status}</b>")
             except Exception: pass
             await show(f"✅ {uid} → {status}")
         elif cmd == "maint":
@@ -212,24 +239,33 @@ async def click(u, ctx):
             copy = sqlite3.connect("backup.db"); db.backup(copy); copy.close()
             with open("backup.db", "rb") as f:
                 await ctx.bot.send_document(OWNER_ID, f, filename=f"xirus-{int(time.time())}.db")
-            await show("✅ Backup bhej diya.")
+            await show("✅ Backup sent.")
         elif cmd == "logs":
             rows = sql("SELECT ts,event FROM logs ORDER BY rowid DESC LIMIT 20")
-            await show("\n".join(esc(f"{t} {e}") for t, e in rows) or "Koi activity nahi.")
+            await show("\n".join(esc(f"{t} {e}") for t, e in rows) or "No activity yet.")
         elif cmd == "stats":
             stats = (await site.call("stats"))["stats"]
             await show("🏆 <b>API Stats</b>\n" + "\n".join(f"{esc(k)}: {esc(v)}" for k, v in stats.items()),
                        [[btn("🚀","Refresh","stats")]])
         elif cmd == "keys":
             page = int(a[0]); keys = (await site.call("keys"))["keys"]
-            kb = [[btn("🔑", f"{k['key_id']} · {k.get('effective_status')}", f"key:{k['key_id']}")] for k in keys[page*8:page*8+8]]
-            if len(keys) > page*8+8: kb.append([btn("➡️","Next",f"keys:{page+1}")])
-            await show(f"🔑 Total keys: {len(keys)}", kb)
+            saved = dict(sql("SELECT key_id,key FROM keys"))
+            lines, kb = [], []
+            for k in keys[page*6:page*6+6]:
+                kid, state = k["key_id"], k.get("effective_status")
+                lines.append(f"🔑 {esc(kid)} · {esc(state)}\n" + (f"<code>{esc(saved[kid])}</code>" if kid in saved else "Key text not available"))
+                kb.append([btn("🔑", f"{kid} · {state}", f"key:{kid}")])
+            if len(keys) > page*6+6: kb.append([btn("➡️","Next",f"keys:{page+1}")])
+            await show(f"💎 <b>All Keys: {len(keys)}</b>\n\n" + "\n\n".join(lines), kb)
         elif cmd == "key":
             kid = a[0]
-            key = next((k for k in (await site.call("keys"))["keys"] if k["key_id"] == kid), {})
-            await show("\n".join(f"{esc(k)}: {esc(v)}" for k, v in key.items()) or "Key nahi mili.",
-                [[btn("👀","Devices",f"devs:{kid}")],
+            key = next((k for k in (await site.call("keys"))["keys"] if k["key_id"] == kid), None)
+            if not key: return await show("❌ Key not found.")
+            saved = sql("SELECT key FROM keys WHERE key_id=?", kid)
+            top = f"🔑 <code>{esc(saved[0][0])}</code>" if saved else "🔑 Key text not available"
+            body = "\n".join(f"{k.replace('_',' ').title()}: <code>{esc(v)}</code>" for k, v in key.items())
+            copy = [[btn("💎","Copy Key",f"copy:{saved[0][0]}","success")]] if saved else []
+            await show(f"{top}\n\n{body}", copy + [[btn("👀","Devices",f"devs:{kid}")],
                  [btn("🚫","Revoke",f"ask:revoke:{kid}","danger"), btn("✅","Restore",f"ask:restore:{kid}","success")],
                  [btn("❌","Delete",f"ask:delete:{kid}","danger")]])
         elif cmd == "devs":
@@ -252,10 +288,10 @@ async def click(u, ctx):
             await out(q.edit_message_text, PROMPTS[a[0]], [CANCEL])
         elif cmd == "logout":
             site.csrf = site.http = None
-            await show("✅ Logout ho gaya.")
+            await show("✅ Logged out.")
         elif cmd == "send":
             message = ctx.user_data.pop("message", None)
-            if not message: return await show("Bhejne ko kuch nahi.")
+            if not message: return await show("Nothing to send.")
             ok = bad = 0
             for (uid,) in sql("SELECT id FROM users WHERE status='APPROVED'"):
                 try:
@@ -276,19 +312,24 @@ async def click(u, ctx):
             await show(f"🚨 Confirm {action}?\n{esc(payload)}{note}", [[btn("✅","Confirm","do","success"), btn("❌","Cancel","menu","danger")]])
         elif cmd == "do":
             pending = ctx.user_data.pop("pending", None)
-            if not pending: return await show("Confirm karne ko kuch nahi.")
+            if not pending: return await show("Nothing to confirm.")
             action, payload = pending
             data = await site.call(action, payload)
             log(f"{action} {data.get('key_id', payload.get('key_id',''))}")
             if action == "generate":
-                await show("✅ Abhi copy karo, ek hi baar dikhegi:\n" + "\n".join(
-                    f"{k}: <code>{esc(data.get(k))}</code>" for k in ("key","key_id","expiry_hours","device_limit","status")))
+                key, kid = data.get("key"), data.get("key_id")
+                if not key: return await show("❌ The website sent no key. Check All Keys.")
+                sql("INSERT OR REPLACE INTO keys VALUES(?,?)", kid, key)
+                await show(f"✅ <b>Key Generated</b>\n\n🔑 <code>{esc(key)}</code>\n\nKey ID: <code>{esc(kid)}</code>\n"
+                           f"Expiry hours: <code>{esc(data.get('expiry_hours'))}</code>\nDevice limit: <code>{esc(data.get('device_limit'))}</code>",
+                           [[btn("💎","Copy Key",f"copy:{key}","success")], [btn("🔑","All Keys","keys:0")]])
             else:
-                await show(f"✅ {esc(data.get('message', 'Ho gaya.'))}")
+                if action == "delete": sql("DELETE FROM keys WHERE key_id=?", payload["key_id"])
+                await show(f"✅ {esc(data.get('message', 'Done.'))}")
     except ApiError as err:
-        await show(f"❌ {esc(err)}")
+        await show(f"❌ <b>Request Failed</b>\n<code>{esc(err)}</code>")
     except (KeyError, IndexError):
-        await show("❌ Data purana ya adhura hai. Menu se dobara kholo.")
+        await show("❌ Data is old or incomplete. Open it again from the menu.")
 
 async def keep_alive(app):
     """Har 5 minute mein Telegram ko ek request."""
@@ -301,7 +342,7 @@ async def on_start(app):
     app.bot_data["keep_alive"] = asyncio.create_task(keep_alive(app))
 
 def main():
-    if not BOT_TOKEN or not OWNER_ID: raise SystemExit("config.py mein BOT_TOKEN aur OWNER_ID bharo")
+    if not BOT_TOKEN or not OWNER_ID: raise SystemExit("Set BOT_TOKEN and OWNER_ID in config.py")
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     app = Application.builder().token(BOT_TOKEN).post_init(on_start).build()
